@@ -148,14 +148,23 @@ function Get-GpuMetrics {
     $dwmIdSet = New-Object 'System.Collections.Generic.HashSet[int]'
     foreach ($id in $dwmIds) { [void]$dwmIdSet.Add([int]$id) }
 
+    if ($dwmIdSet.Count -eq 0) {
+        throw 'No dwm.exe process was found in this session.'
+    }
+
     $dwmBytes = 0.0
+    $matchedDwmRows = 0
     foreach ($row in $processRows) {
         if ($row.InstanceName -match 'pid_(\d+)') {
             $pidValue = [int]$Matches[1]
             if ($dwmIdSet.Contains($pidValue)) {
                 $dwmBytes += [double]$row.CookedValue
+                $matchedDwmRows++
             }
         }
+    }
+    if ($matchedDwmRows -eq 0) {
+        throw 'GPU process counters were available, but no dwm.exe PID could be matched. DWM usage is not reported as zero.'
     }
 
     $adapterBytes = 0.0
