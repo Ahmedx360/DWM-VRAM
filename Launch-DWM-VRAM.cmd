@@ -1,0 +1,9 @@
+@echo off
+setlocal
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0DWM-VRAM.ps1"
+if errorlevel 1 (
+  echo.
+  echo DWM-VRAM Lab exited with an error.
+  pause
+)
+endlocal
