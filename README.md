@@ -6,6 +6,8 @@ This is deliberately **not** a replacement dwm.exe, injected DLL, driver patch, 
 
 ## Current capabilities
 
+- GPU performance-counter sampling runs in a background PowerShell job, so the WinForms interface remains responsive while Windows collects a sample. Failed counter queries retry with a delay rather than spinning continuously.
+
 - Live dwm.exe dedicated-memory reading.
 - Live total dedicated-memory usage across GPU adapters.
 - 15-second baseline and after captures (one sample per second).
