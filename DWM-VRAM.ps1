@@ -471,14 +471,17 @@ $displayButton.Add_Click({ Start-Process 'ms-settings:display' })
 # GPU counter sampling is isolated in a background PowerShell job.
 # The WinForms timer only checks job state and updates controls; it never calls Get-Counter.
 $script:SamplerFailure = $null
+$script:NextSamplerStartUtc = [DateTime]::MinValue
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 200
 $timer.Add_Tick({
     if ($null -eq $script:GpuJob) {
+        if ([DateTime]::UtcNow -lt $script:NextSamplerStartUtc) { return }
         try {
             $script:GpuJob = Start-Job -ScriptBlock $script:GpuSampler
         } catch {
             $script:SamplerFailure = $_.Exception.Message
+            $script:NextSamplerStartUtc = [DateTime]::UtcNow.AddSeconds(5)
             $script:DwmValue.Text = 'Unavailable'
             $script:AdapterValue.Text = 'Unavailable'
             Set-Status ("Could not start background GPU sampler: " + $script:SamplerFailure)
@@ -506,8 +509,10 @@ $timer.Add_Tick({
                 if ($script:Capture.Valid -ge 15) { Finish-Capture }
             }
             $script:SamplerFailure = $null
+            $script:NextSamplerStartUtc = [DateTime]::UtcNow.AddSeconds(1)
         } catch {
             $script:SamplerFailure = $_.Exception.Message
+            $script:NextSamplerStartUtc = [DateTime]::UtcNow.AddSeconds(5)
             if ($null -ne $script:Capture) {
                 $script:Capture.Failed++
                 if ($script:Capture.Failed -ge 5) { Finish-Capture }
@@ -519,6 +524,7 @@ $timer.Add_Tick({
             $script:GpuJob = $null
         }
     } elseif ($state -eq 'Failed' -or $state -eq 'Stopped') {
+        $script:NextSamplerStartUtc = [DateTime]::UtcNow.AddSeconds(5)
         try {
             $reason = $script:GpuJob.ChildJobs[0].JobStateInfo.Reason
             if ($null -ne $reason) { $script:SamplerFailure = $reason.Message }
