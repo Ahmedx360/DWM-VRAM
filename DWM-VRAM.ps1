@@ -126,31 +126,25 @@ function Get-CurrentSettings {
     }
 }
 
-function Get-GpuMetrics {
-    # Same Windows WDDM performance-counter families used by Task Manager.
+$script:GpuJob = $null
+$script:GpuSampler = {
+    $ErrorActionPreference = 'Stop'
     $paths = @(
         '\GPU Adapter Memory(*)\Dedicated Usage',
         '\GPU Process Memory(*)\Dedicated Usage'
     )
-    $samples = @(Get-Counter -Counter $paths -ErrorAction Stop | ForEach-Object { $_.CounterSamples })
-
+    $samples = @(Get-Counter -Counter $paths -MaxSamples 1 -ErrorAction Stop | ForEach-Object { $_.CounterSamples })
     $adapterRows = @($samples | Where-Object { $_.Path -match '\\GPU Adapter Memory\(' })
     $processRows = @($samples | Where-Object { $_.Path -match '\\GPU Process Memory\(' })
-
     if ($adapterRows.Count -eq 0 -or $processRows.Count -eq 0) {
-        throw 'Windows GPU memory counters were found, but returned no adapter/process samples.'
+        throw 'Windows GPU performance counters returned no adapter/process samples.'
     }
 
-    $dwmIds = @(
-        Get-Process -Name 'dwm' -ErrorAction SilentlyContinue |
-        Select-Object -ExpandProperty Id
-    )
+    $dwmIds = @(Get-Process -Name 'dwm' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+    if ($dwmIds.Count -eq 0) { throw 'No dwm.exe process was found in this session.' }
+
     $dwmIdSet = New-Object 'System.Collections.Generic.HashSet[int]'
     foreach ($id in $dwmIds) { [void]$dwmIdSet.Add([int]$id) }
-
-    if ($dwmIdSet.Count -eq 0) {
-        throw 'No dwm.exe process was found in this session.'
-    }
 
     $dwmBytes = 0.0
     $matchedDwmRows = 0
@@ -164,19 +158,17 @@ function Get-GpuMetrics {
         }
     }
     if ($matchedDwmRows -eq 0) {
-        throw 'GPU process counters were available, but no dwm.exe PID could be matched. DWM usage is not reported as zero.'
+        throw 'GPU process counters were available, but no dwm.exe PID could be matched.'
     }
 
     $adapterBytes = 0.0
-    foreach ($row in $adapterRows) {
-        $adapterBytes += [double]$row.CookedValue
-    }
+    foreach ($row in $adapterRows) { $adapterBytes += [double]$row.CookedValue }
 
     [pscustomobject]@{
         DwmMiB = [Math]::Round($dwmBytes / 1MB, 1)
         AdapterMiB = [Math]::Round($adapterBytes / 1MB, 1)
         DwmProcessCount = $dwmIdSet.Count
-        Timestamp = Get-Date
+        Timestamp = (Get-Date).ToString('HH:mm:ss')
     }
 }
 
@@ -196,8 +188,8 @@ function Start-Capture([string]$target) {
     }
     $script:Capture = [pscustomobject]@{
         Target = $target
-        Ticks = 0
         Valid = 0
+        Failed = 0
         DwmSum = 0.0
         AdapterSum = 0.0
     }
@@ -476,33 +468,72 @@ $script:AfterButton.Add_Click({
 })
 $displayButton.Add_Click({ Start-Process 'ms-settings:display' })
 
+# GPU counter sampling is isolated in a background PowerShell job.
+# The WinForms timer only checks job state and updates controls; it never calls Get-Counter.
+$script:SamplerFailure = $null
 $timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 1000
+$timer.Interval = 200
 $timer.Add_Tick({
-    try {
-        $metrics = Get-GpuMetrics
-        $script:LastMetrics = $metrics
-        $script:DwmValue.Text = Format-MiB $metrics.DwmMiB
-        $script:AdapterValue.Text = Format-MiB $metrics.AdapterMiB
-        $script:DwmDetail.Text = "$($metrics.DwmProcessCount) dwm.exe process(es); live Windows counter"
-        $script:AdapterDetail.Text = "Updated $($metrics.Timestamp.ToString('HH:mm:ss'))"
-
-        if ($null -ne $script:Capture) {
-            $script:Capture.Ticks++
-            $script:Capture.Valid++
-            $script:Capture.DwmSum += [double]$metrics.DwmMiB
-            $script:Capture.AdapterSum += [double]$metrics.AdapterMiB
-            if ($script:Capture.Ticks -ge 15) { Finish-Capture }
+    if ($null -eq $script:GpuJob) {
+        try {
+            $script:GpuJob = Start-Job -ScriptBlock $script:GpuSampler
+        } catch {
+            $script:SamplerFailure = $_.Exception.Message
+            $script:DwmValue.Text = 'Unavailable'
+            $script:AdapterValue.Text = 'Unavailable'
+            Set-Status ("Could not start background GPU sampler: " + $script:SamplerFailure)
         }
-    } catch {
-        $script:DwmValue.Text = 'Unavailable'
-        $script:AdapterValue.Text = 'Unavailable'
-        $script:DwmDetail.Text = 'Windows GPU performance counters could not be read.'
-        if ($null -ne $script:Capture) {
-            $script:Capture.Ticks++
-            if ($script:Capture.Ticks -ge 15) { Finish-Capture }
-        } else {
-            Set-Status 'GPU memory counters unavailable. Try Windows 10 1709+ / Windows 11 and check Performance Monitor.'
+        return
+    }
+
+    $state = $script:GpuJob.State
+    if ($state -eq 'Completed') {
+        try {
+            $result = @(Receive-Job -Job $script:GpuJob -ErrorAction Stop | Select-Object -Last 1)
+            if ($result.Count -eq 0) { throw 'GPU sampler completed without returning a measurement.' }
+            $metrics = $result[0]
+
+            $script:LastMetrics = $metrics
+            $script:DwmValue.Text = Format-MiB $metrics.DwmMiB
+            $script:AdapterValue.Text = Format-MiB $metrics.AdapterMiB
+            $script:DwmDetail.Text = "$($metrics.DwmProcessCount) dwm.exe process(es); live Windows counter"
+            $script:AdapterDetail.Text = "Updated $($metrics.Timestamp)"
+
+            if ($null -ne $script:Capture) {
+                $script:Capture.Valid++
+                $script:Capture.DwmSum += [double]$metrics.DwmMiB
+                $script:Capture.AdapterSum += [double]$metrics.AdapterMiB
+                if ($script:Capture.Valid -ge 15) { Finish-Capture }
+            }
+            $script:SamplerFailure = $null
+        } catch {
+            $script:SamplerFailure = $_.Exception.Message
+            if ($null -ne $script:Capture) {
+                $script:Capture.Failed++
+                if ($script:Capture.Failed -ge 5) { Finish-Capture }
+            } else {
+                Set-Status ("GPU counter read failed: " + $script:SamplerFailure)
+            }
+        } finally {
+            Remove-Job -Job $script:GpuJob -Force -ErrorAction SilentlyContinue
+            $script:GpuJob = $null
+        }
+    } elseif ($state -eq 'Failed' -or $state -eq 'Stopped') {
+        try {
+            $reason = $script:GpuJob.ChildJobs[0].JobStateInfo.Reason
+            if ($null -ne $reason) { $script:SamplerFailure = $reason.Message }
+            if ([string]::IsNullOrWhiteSpace($script:SamplerFailure)) {
+                $script:SamplerFailure = "GPU sampler job ended with state $state."
+            }
+            if ($null -ne $script:Capture) {
+                $script:Capture.Failed++
+                if ($script:Capture.Failed -ge 5) { Finish-Capture }
+            } else {
+                Set-Status ("GPU counter read failed: " + $script:SamplerFailure)
+            }
+        } finally {
+            Remove-Job -Job $script:GpuJob -Force -ErrorAction SilentlyContinue
+            $script:GpuJob = $null
         }
     }
 })
@@ -515,5 +546,9 @@ if (Test-Path -LiteralPath $script:BackupPath) {
 $timer.Start()
 [void]$form.ShowDialog()
 $timer.Stop()
+if ($null -ne $script:GpuJob) {
+    Stop-Job -Job $script:GpuJob -ErrorAction SilentlyContinue
+    Remove-Job -Job $script:GpuJob -Force -ErrorAction SilentlyContinue
+}
 $timer.Dispose()
 $form.Dispose()
